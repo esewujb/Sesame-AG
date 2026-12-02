@@ -1,0 +1,81 @@
+name: Generate Signing Key
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    name: Generate Android keystore and certificate fingerprint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          architecture: x64
+
+      - name: Generate keystore, password, fingerprint and artifact password
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p keyout
+
+          KEY_PASSWORD=$(openssl rand -hex 16)
+          ARTIFACT_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-24)
+          ALIAS="sesame"
+
+          # PKCS#12 与 Android apksigner 兼容；密钥库密码和私钥密码使用同一个随机密码。
+          keytool -genkeypair -v \
+            -keystore keyout/sesame.jks \
+            -storetype PKCS12 \
+            -alias "$ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$KEY_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -dname "CN=sesame, OU=dev, O=personal, L=CN, ST=CN, C=CN"
+
+          # 导出 DER 证书并计算 SHA-256 指纹；格式与 apksigner 校验使用的证书指纹一致。
+          keytool -exportcert \
+            -keystore keyout/sesame.jks \
+            -alias "$ALIAS" \
+            -storepass "$KEY_PASSWORD" \
+            -file keyout/cert.der
+
+          FINGERPRINT=$(openssl dgst -sha256 keyout/cert.der | awk '{print toupper($NF)}')
+          B64=$(base64 -w 0 keyout/sesame.jks)
+
+          if [[ ! "$FINGERPRINT" =~ ^[0-9A-F]{64}$ ]]; then
+            echo "Generated fingerprint is invalid: $FINGERPRINT" >&2
+            exit 1
+          fi
+
+          # 不要把 Base64 或密码打印到日志；全部写入 Artifact 中的 info.txt。
+          {
+            echo "ANDROID_SIGNING_KEY=$B64"
+            echo "ANDROID_KEY_ALIAS=$ALIAS"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEY_PASSWORD"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
+            echo "OFFICIAL_SIGNING_CERT_SHA256=$FINGERPRINT"
+            echo "ARTIFACT_PASSWORD=$ARTIFACT_PASSWORD"
+          } > keyout/info.txt
+
+          echo "OFFICIAL_SIGNING_CERT_SHA256=$FINGERPRINT" > keyout/fingerprint.txt
+
+      - name: Upload signing key artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-key
+          path: |
+            keyout/sesame.jks
+            keyout/info.txt
+            keyout/fingerprint.txt
+            keyout/cert.der
+          retention-days: 1
+          if-no-files-found: error
